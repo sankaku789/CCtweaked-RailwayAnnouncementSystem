@@ -11,6 +11,12 @@ return {
         maxConsecutiveFailures = 5,
     },
 
+    updater = {
+        enabled = true,
+        ref = "main",
+        cooldownHours = 48,
+    },
+
     input = {
         bundled = {
             side = "top",

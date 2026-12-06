@@ -3,6 +3,7 @@ local DEFAULT_REF = "main"
 local INSTALL_ROOT = "/"
 
 local RUNTIME_FILES = {
+    "VERSION",
     "startup.lua",
     "import_audio.lua",
 
@@ -37,6 +38,7 @@ local RUNTIME_FILES = {
     "src/metadata/provider.lua",
 
     "src/util/log.lua",
+    "src/util/updater.lua",
 }
 
 local PRESERVED_FILES = {

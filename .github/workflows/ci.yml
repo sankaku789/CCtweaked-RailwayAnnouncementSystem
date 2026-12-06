@@ -68,3 +68,7 @@ jobs:
       - name: Test event-driven timers and wakeups
         run: |
           lua5.2 tests/event_driven_timers_test.lua
+
+      - name: Test startup updater
+        run: |
+          lua5.2 tests/updater_test.lua

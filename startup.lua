@@ -97,6 +97,58 @@ local function runApplication()
     end
 end
 
+-- function: Load updater settings from config.lua with safe defaults.
+local function loadUpdaterOptions()
+    local options = {
+        enabled = true,
+        ref = "main",
+        cooldownHours = 48,
+    }
+
+    local ok, config = pcall(dofile, "/config.lua")
+    local updater = ok and type(config) == "table" and config.updater or nil
+    if type(updater) ~= "table" then
+        return options
+    end
+
+    if updater.enabled ~= nil then
+        options.enabled = updater.enabled == true
+    end
+    if type(updater.ref) == "string" and updater.ref ~= "" then
+        options.ref = updater.ref
+    end
+    if type(updater.repository) == "string" and updater.repository ~= "" then
+        options.repository = updater.repository
+    end
+    if tonumber(updater.cooldownHours) ~= nil then
+        options.cooldownHours = math.max(0, tonumber(updater.cooldownHours))
+    end
+
+    return options
+end
+
+-- function: Run the startup update checker once per boot/chunk load.
+local function runStartupUpdater()
+    local okMod, updater = pcall(require, "util.updater")
+    if not okMod or type(updater) ~= "table" or type(updater.checkAndUpdate) ~= "function" then
+        return
+    end
+
+    local okCheck, result = pcall(updater.checkAndUpdate, loadUpdaterOptions())
+    if not okCheck then
+        printError("Startup updater failed: " .. tostring(result))
+        return
+    end
+
+    if type(result) == "table" and result.status == "updated" then
+        print("Runtime updated to " .. tostring(result.version) .. "; rebooting...")
+        sleep(0.5)
+        os.reboot()
+    end
+end
+
+runStartupUpdater()
+
 local consecutiveFailures = 0
 
 while true do
