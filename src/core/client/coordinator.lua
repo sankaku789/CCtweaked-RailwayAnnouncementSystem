@@ -367,9 +367,7 @@ end
 -- function: Handle coordination messages after startup.
 function Coordinator:_monitorNetwork()
     if not self.networkReady then
-        while true do
-            sleep(60)
-        end
+        return
     end
 
     while true do
@@ -414,18 +412,19 @@ end
 -- function: Fail-stop a client when its bound server lease expires.
 function Coordinator:_watchServer()
     if self.isServer then
-        while true do
-            sleep(60)
-        end
+        return
     end
 
     while true do
-        sleep(0.25)
-        if now() - (tonumber(self.lastServerSeenAt) or 0) > SERVER_LEASE_MS then
+        local lastSeen = tonumber(self.lastServerSeenAt) or 0
+        local remainingMs = (lastSeen + SERVER_LEASE_MS) - now()
+        if remainingMs < 0 then
             self:_reboot(("Bound announcement server %s lease expired; rebooting"):format(
                 tostring(self.serverId)
             ))
         end
+
+        sleep(math.max(0.05, (remainingMs + 1) / 1000))
     end
 end
 

@@ -279,4 +279,59 @@ assert(player:playSegments({ "long" }, 1) == false, "an interrupt must stop play
 assert(decoderCalls == 1, "no further chunks must be decoded after an interrupt")
 assert(#speakers.submitted == 1, "no further chunks must be submitted after an interrupt")
 
+-- Multi-chunk files (such as longer guidance bells) are cached across chunks
+-- once played repeatedly, and reuse all decoded chunks without copying.
+resetState()
+files["long_bell"] = { size = 42610, modification = 7 }
+fakeChunks["long_bell"] = { "chunk1", "chunk2", "chunk3" }
+
+speakers = newSpeakers()
+player = Player.new(speakers)
+assert(player:playSegments({ "long_bell" }, 1) == true)
+assert(decoderCalls == 3, "first play of multi-chunk file must decode all chunks")
+assert(player.pcmCacheSamples == 0, "first play must not promote into PCM cache")
+
+assert(player:playSegments({ "long_bell" }, 1) == true)
+assert(decoderCalls == 6, "second play decodes and promotes multi-chunk file")
+local cachedChunk1 = decodedTables[4]
+local cachedChunk2 = decodedTables[5]
+local cachedChunk3 = decodedTables[6]
+assert(player.pcmCacheSamples == 18, "all decoded samples across chunks must be accounted for")
+
+speakers.submitted = {}
+assert(player:playSegments({ "long_bell" }, 1) == true)
+assert(decoderCalls == 6, "third play of multi-chunk file must hit the PCM cache")
+assert(#speakers.submitted == 4, "all three cached chunks and the barrier must be submitted")
+assert(speakers.submitted[1] == cachedChunk1, "cached chunk 1 must be reused without copying")
+assert(speakers.submitted[2] == cachedChunk2, "cached chunk 2 must be reused without copying")
+assert(speakers.submitted[3] == cachedChunk3, "cached chunk 3 must be reused without copying")
+assert(speakers.submitted[4][1] == 0, "completion barrier must follow cached chunks")
+
+-- An interrupt mid-playback of a cached multi-chunk entry stops immediately.
+speakers.submitted = {}
+speakers.onPlay = function(index)
+    if index == 2 then
+        player:interrupt()
+    end
+end
+assert(player:playSegments({ "long_bell" }, 1) == false, "interrupt must abort cached multi-chunk playback")
+assert(#speakers.submitted == 2, "no further cached chunks must be submitted after interrupt")
+assert(decoderCalls == 6, "cached playback interrupt must not re-decode")
+
+-- A multi-chunk file whose total decoded samples exceed pcmCacheMaxSamples is not cached.
+resetState()
+files["too_many_samples"] = { size = 100, modification = 1 }
+fakeChunks["too_many_samples"] = { "12345", "67890" }
+
+speakers = newSpeakers()
+player = Player.new(speakers, nil, {
+    pcmCacheMaxSamples = 8,
+    pcmCacheMaxFileBytes = 4096,
+    pcmCachePromoteAfterPlays = 1,
+})
+assert(player:playSegments({ "too_many_samples" }, 1) == true)
+assert(player.pcmCacheSamples == 0, "oversized sample count must not be cached")
+assert(player:playSegments({ "too_many_samples" }, 1) == true)
+assert(decoderCalls == 4, "oversized sample count must decode again on subsequent plays")
+
 print("player PCM stream tests passed")

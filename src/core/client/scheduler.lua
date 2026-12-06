@@ -1,12 +1,54 @@
 local Scheduler = {}
 Scheduler.__index = Scheduler
 
-local DEPARTURE_SCHEDULE_CHECK_SECONDS = 0.05
 local APPROACH_TIMEOUT_SECONDS = 120
-local APPROACH_TIMEOUT_CHECK_SECONDS = 0.25
+local MIN_TIMER_SECONDS = 0.05
+local DEPARTURE_WAKE_EVENT = "railway_scheduler_departure_wake"
+local APPROACH_WAKE_EVENT = "railway_scheduler_approach_wake"
+local PERIODIC_WAKE_EVENT = "railway_scheduler_periodic_wake"
 
+-- function: Return the current UTC timestamp in milliseconds.
 local function now()
     return os.epoch("utc")
+end
+
+-- function: Queue an internal scheduler wakeup event when supported by the runtime.
+local function queueWakeEvent(eventName)
+    if type(os.queueEvent) == "function" then
+        os.queueEvent(eventName)
+    end
+end
+
+-- function: Cancel an active ComputerCraft timer if supported by the runtime.
+local function cancelTimer(timerId)
+    if timerId and type(os.cancelTimer) == "function" then
+        pcall(os.cancelTimer, timerId)
+    end
+end
+
+-- function: Sleep until either a UTC deadline arrives or a wakeup event is received.
+local function waitUntilOrEvent(deadline, wakeEvent)
+    if deadline == nil then
+        os.pullEvent(wakeEvent)
+        return "event"
+    end
+
+    local remainingSeconds = (deadline - now()) / 1000
+    if remainingSeconds <= 0 then
+        return "due"
+    end
+
+    local timerId = os.startTimer(math.max(MIN_TIMER_SECONDS, remainingSeconds))
+    while true do
+        local event, value = os.pullEvent()
+        if event == wakeEvent then
+            cancelTimer(timerId)
+            return "event"
+        end
+        if event == "timer" and value == timerId then
+            return "timer"
+        end
+    end
 end
 
 local function priorityFor(config, typeName)
@@ -119,6 +161,8 @@ function Scheduler:_resetPeriodicTimers()
             end
         end
     end
+
+    queueWakeEvent(PERIODIC_WAKE_EVENT)
 end
 
 function Scheduler:_handleStateChange()
@@ -236,6 +280,8 @@ function Scheduler:_handleApproach()
     self.outOfServiceDueAt = nil
     self.stoppedMetadata = nil
     self.approachTimeoutAt = now() + (APPROACH_TIMEOUT_SECONDS * 1000)
+    queueWakeEvent(DEPARTURE_WAKE_EVENT)
+    queueWakeEvent(APPROACH_WAKE_EVENT)
     self.trackState:set("APPROACH")
     self:_handleStateChange()
     self:_beginSharedGuidanceHold()
@@ -272,6 +318,7 @@ function Scheduler:_handleDeparture()
     end
     self:_cancelDepartureSchedule()
     self.approachTimeoutAt = nil
+    queueWakeEvent(APPROACH_WAKE_EVENT)
 
     if self.trackState:get() ~= "PLATFORM" then
         self.trackState:set("PLATFORM")
@@ -286,6 +333,7 @@ function Scheduler:_handleDeparture()
     else
         self.departureDueAt = dueAt
     end
+    queueWakeEvent(DEPARTURE_WAKE_EVENT)
 
     if self.logger then
         self.logger.event("State", outOfService and "PLATFORM (out-of-service dwell)" or "PLATFORM (departure reserved)")
@@ -306,6 +354,7 @@ function Scheduler:_handleReset()
     local resetAt = now()
     self:_cancelDepartureSchedule()
     self.approachTimeoutAt = nil
+    queueWakeEvent(APPROACH_WAKE_EVENT)
     self.stoppedMetadata = nil
     self.sharedGuidanceHold = false
     self.trackState:set("IDLE")
@@ -343,42 +392,51 @@ function Scheduler:monitorInput()
     end
 end
 
-function Scheduler:monitorPeriodic()
-    local checkInterval = tonumber((self.config.periodic or {}).checkIntervalSeconds) or 1
-    if checkInterval <= 0 then
-        checkInterval = 1
-    end
+-- function: Evaluate enabled periodic announcements and return the next UTC deadline.
+function Scheduler:_stepPeriodic(currentTime)
+    currentTime = tonumber(currentTime) or now()
+    local currentState = self.trackState:get()
+    local nextDueAt = nil
 
-    while true do
-        local currentTime = now()
-        local currentState = self.trackState:get()
-
-        for name, cfg in pairs(self.config.periodic or {}) do
-            if type(cfg) == "table" and type(cfg.type) == "string" then
-                if cfg.enabled == true and cfg.state == currentState then
-                    local intervalMs = tonumber(cfg.intervalMs) or 0
-                    local initialDelayMs = tonumber(cfg.initialDelayMs)
-                    if initialDelayMs == nil then
-                        initialDelayMs = intervalMs
-                    end
-
-                    local dueAt = self.periodicNextAt[name]
-                    if dueAt == nil then
-                        self.periodicNextAt[name] = currentTime + math.max(0, initialDelayMs)
-                    elseif currentTime >= dueAt then
-                        local queued = self:_enqueue(cfg.type)
-                        if queued and self.logger then
-                            self.logger.event("Periodic", tostring(cfg.type))
-                        end
-                        self.periodicNextAt[name] = currentTime + math.max(1000, intervalMs)
-                    end
-                else
-                    self.periodicNextAt[name] = nil
+    for name, cfg in pairs(self.config.periodic or {}) do
+        if type(cfg) == "table" and type(cfg.type) == "string" then
+            if cfg.enabled == true and cfg.state == currentState then
+                local intervalMs = tonumber(cfg.intervalMs) or 0
+                local initialDelayMs = tonumber(cfg.initialDelayMs)
+                if initialDelayMs == nil then
+                    initialDelayMs = intervalMs
                 end
+
+                local dueAt = self.periodicNextAt[name]
+                if dueAt == nil then
+                    dueAt = currentTime + math.max(0, initialDelayMs)
+                    self.periodicNextAt[name] = dueAt
+                elseif currentTime >= dueAt then
+                    local queued = self:_enqueue(cfg.type)
+                    if queued and self.logger then
+                        self.logger.event("Periodic", tostring(cfg.type))
+                    end
+                    dueAt = currentTime + math.max(1000, intervalMs)
+                    self.periodicNextAt[name] = dueAt
+                end
+
+                if dueAt and (nextDueAt == nil or dueAt < nextDueAt) then
+                    nextDueAt = dueAt
+                end
+            else
+                self.periodicNextAt[name] = nil
             end
         end
+    end
 
-        sleep(checkInterval)
+    return nextDueAt
+end
+
+-- function: Trigger enabled periodic announcements when their deadlines arrive.
+function Scheduler:monitorPeriodic()
+    while true do
+        local nextDueAt = self:_stepPeriodic(now())
+        waitUntilOrEvent(nextDueAt, PERIODIC_WAKE_EVENT)
     end
 end
 
@@ -386,6 +444,12 @@ end
 function Scheduler:_cancelDepartureSchedule()
     self.departureDueAt = nil
     self.outOfServiceDueAt = nil
+    queueWakeEvent(DEPARTURE_WAKE_EVENT)
+end
+
+-- function: Return the active departure or out-of-service dwell deadline in UTC milliseconds.
+function Scheduler:_nextDepartureDeadline()
+    return tonumber(self.outOfServiceDueAt) or tonumber(self.departureDueAt)
 end
 
 -- function: Submit the reserved departure only when its playback deadline arrives.
@@ -411,10 +475,13 @@ function Scheduler:_dispatchDepartureIfDue(currentTime)
     return self:_enqueue("departure")
 end
 
+-- function: Wait until a reserved departure or out-of-service dwell deadline arrives.
 function Scheduler:monitorDepartureSchedule()
     while true do
-        self:_dispatchDepartureIfDue(now())
-        sleep(DEPARTURE_SCHEDULE_CHECK_SECONDS)
+        local currentTime = now()
+        if not self:_dispatchDepartureIfDue(currentTime) then
+            waitUntilOrEvent(self:_nextDepartureDeadline(), DEPARTURE_WAKE_EVENT)
+        end
     end
 end
 
@@ -447,13 +514,15 @@ function Scheduler:_handleApproachTimeout()
     return true
 end
 
+-- function: Wait until an active approach safety timeout expires.
 function Scheduler:monitorApproachTimeout()
     while true do
         local timeoutAt = tonumber(self.approachTimeoutAt)
         if timeoutAt and now() >= timeoutAt then
             self:_handleApproachTimeout()
+        else
+            waitUntilOrEvent(timeoutAt, APPROACH_WAKE_EVENT)
         end
-        sleep(APPROACH_TIMEOUT_CHECK_SECONDS)
     end
 end
 
@@ -461,6 +530,7 @@ end
 function Scheduler:_finishDepartureState()
     self:_cancelDepartureSchedule()
     self.approachTimeoutAt = nil
+    queueWakeEvent(APPROACH_WAKE_EVENT)
     self.stoppedMetadata = nil
     self.trackState:set("IDLE")
     self:_handleStateChange()

@@ -181,8 +181,12 @@ function app.run()
     local guidanceServer = nil
 
     if coordinator:ownsServer() then
+        local pcmCacheOptions = type(config.speaker) == "table"
+            and type(config.speaker.pcmCache) == "table"
+            and config.speaker.pcmCache
+            or nil
         speakers = Speakers.connect(config.speaker, log)
-        player = Player.new(speakers, log)
+        player = Player.new(speakers, log, pcmCacheOptions)
         assetServer = AssetServer.new({
             logger = log,
             groupId = coordinator:getGroupId(),

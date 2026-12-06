@@ -1,3 +1,5 @@
+local Protocol = require("core.protocol")
+
 local GuidanceServer = {}
 GuidanceServer.__index = GuidanceServer
 
@@ -5,10 +7,26 @@ local DEFAULT_PATH = "audio/guidance/bell.dfpwm"
 local DEFAULT_INTERVAL_SECONDS = 5
 local DEFAULT_PRIORITY = -1
 local CLIENT_LEASE_MS = 3500
-local CHECK_SECONDS = 0.05
+local MIN_TIMER_SECONDS = 0.05
+local WAKE_EVENT = "railway_guidance_wake"
 
+-- function: Return the current UTC timestamp in milliseconds.
 local function now()
     return os.epoch("utc")
+end
+
+-- function: Queue an internal guidance wakeup event when supported by the runtime.
+local function queueWakeEvent()
+    if type(os.queueEvent) == "function" then
+        os.queueEvent(WAKE_EVENT)
+    end
+end
+
+-- function: Cancel an active ComputerCraft timer if supported by the runtime.
+local function cancelTimer(timerId)
+    if timerId and type(os.cancelTimer) == "function" then
+        pcall(os.cancelTimer, timerId)
+    end
 end
 
 -- function: Create the server-side shared guidance bell service.
@@ -61,6 +79,14 @@ end
 -- function: Attach the authoritative playback server.
 function GuidanceServer:setPlaybackServer(server)
     self.playbackServer = server
+    self:notifyStateChanged()
+end
+
+-- function: Wake the guidance scheduling loop after external state changes.
+function GuidanceServer:notifyStateChanged()
+    if self.enabled then
+        queueWakeEvent()
+    end
 end
 
 -- function: Create fresh per-client state for one boot instance.
@@ -97,6 +123,9 @@ function GuidanceServer:touchClient(clientId, instanceId)
         if removedConstraint and self.nextBellAt == nil then
             self.nextBellAt = now() + (self.initialDelaySeconds * 1000)
         end
+        if removedConstraint then
+            self:notifyStateChanged()
+        end
     else
         if state.instanceId == nil and instanceId ~= nil then
             state.instanceId = instanceId
@@ -126,6 +155,8 @@ function GuidanceServer:updateClient(clientId, incoming, instanceId)
     end
 
     local wasBlocked = state and state.blocked == true or false
+    local previousResumeAt = state and tonumber(state.resumeAt) or nil
+    local previousNextBellAt = self.nextBellAt
     local blocked = incoming.blocked == true
     local resumeAt = tonumber(incoming.resumeAt)
     if blocked then
@@ -153,6 +184,13 @@ function GuidanceServer:updateClient(clientId, incoming, instanceId)
         end
     elseif wasBlocked and self.nextBellAt == nil then
         self.nextBellAt = now() + (self.initialDelaySeconds * 1000)
+    end
+
+    if wasBlocked ~= blocked
+        or previousResumeAt ~= resumeAt
+        or previousNextBellAt ~= self.nextBellAt
+    then
+        self:notifyStateChanged()
     end
 
     return true
@@ -215,12 +253,14 @@ function GuidanceServer:onPlaybackFinished(request, completed, completedAt)
             -- interrupted this bell finishes and publishes its own policy.
             self.nextBellAt = nil
         end
+        self:notifyStateChanged()
         return
     end
 
     local blocked, resumeAt = self:_constraint()
     if blocked then
         self.nextBellAt = nil
+        self:notifyStateChanged()
         return
     end
 
@@ -232,6 +272,7 @@ function GuidanceServer:onPlaybackFinished(request, completed, completedAt)
         nextAt = resumeAt
     end
     self.nextBellAt = nextAt
+    self:notifyStateChanged()
 end
 
 -- function: Queue one internal guidance request when the shared speaker is idle and due.
@@ -290,12 +331,69 @@ function GuidanceServer:_tryQueueBell()
     end
 end
 
+-- function: Compute the next UTC millisecond deadline when guidance scheduling must wake.
+function GuidanceServer:_nextWakeAt(currentTime)
+    if not self.enabled or not self.playbackServer or self.guidanceRequestId ~= nil then
+        return nil
+    end
+
+    currentTime = tonumber(currentTime) or now()
+    local blocked, resumeAt = self:_constraint()
+    local earliestLeaseExpiry = nil
+
+    for _, state in pairs(self.clients) do
+        local isConstraining = state.blocked == true
+            or (tonumber(state.resumeAt) ~= nil and tonumber(state.resumeAt) > currentTime)
+        if isConstraining then
+            local expiresAt = (tonumber(state.lastSeen) or 0) + CLIENT_LEASE_MS + 1
+            if earliestLeaseExpiry == nil or expiresAt < earliestLeaseExpiry then
+                earliestLeaseExpiry = expiresAt
+            end
+        end
+    end
+
+    if blocked then
+        return earliestLeaseExpiry
+    end
+
+    if resumeAt then
+        if earliestLeaseExpiry and earliestLeaseExpiry < resumeAt then
+            return earliestLeaseExpiry
+        end
+        return resumeAt
+    end
+
+    if not self.playbackServer:isIdle() then
+        return nil
+    end
+
+    return tonumber(self.nextBellAt)
+end
+
+-- function: Wait until either the next guidance deadline arrives or a relevant state event fires.
+function GuidanceServer:_waitForNextCheck(nextWakeAt)
+    local timerId = nil
+    if nextWakeAt ~= nil then
+        local remainingSeconds = (nextWakeAt - now()) / 1000
+        timerId = os.startTimer(math.max(MIN_TIMER_SECONDS, remainingSeconds))
+    end
+
+    while true do
+        local event, value = os.pullEvent()
+        if event == WAKE_EVENT or event == Protocol.SERVER_QUEUE_EVENT then
+            cancelTimer(timerId)
+            return "event"
+        end
+        if timerId and event == "timer" and value == timerId then
+            return "timer"
+        end
+    end
+end
+
 -- function: Run the shared guidance cadence loop.
 function GuidanceServer:run()
     if not self.enabled then
-        while true do
-            sleep(60)
-        end
+        return
     end
 
     if self.logger then
@@ -307,7 +405,8 @@ function GuidanceServer:run()
 
     while true do
         self:_tryQueueBell()
-        sleep(CHECK_SECONDS)
+        local nextWakeAt = self:_nextWakeAt(now())
+        self:_waitForNextCheck(nextWakeAt)
     end
 end
 

@@ -10,9 +10,9 @@ local DFPWM_READ_SIZE = PCM_CHUNK_SIZE / 8
 local PLAYBACK_COMPLETION_BARRIER = { 0 }
 local INTERRUPT_EVENT = "railway_player_interrupt"
 
--- Defaults for the decoded PCM cache for short, frequently replayed assets.
-local DEFAULT_PCM_CACHE_MAX_SAMPLES = 65536
-local DEFAULT_PCM_CACHE_MAX_FILE_BYTES = 4 * 1024
+-- Defaults for the decoded PCM cache for frequently replayed assets (such as guidance bells).
+local DEFAULT_PCM_CACHE_MAX_SAMPLES = 512 * 1024
+local DEFAULT_PCM_CACHE_MAX_FILE_BYTES = 64 * 1024
 local DEFAULT_PCM_CACHE_PROMOTE_AFTER_PLAYS = 2
 
 local function isPause(item)
@@ -97,8 +97,8 @@ function Player:_evictOldestPcmCacheEntry()
     return true
 end
 
--- function: Keep one decoded small file only after it has been played repeatedly.
-function Player:_rememberPcmCache(path, attributes, samples)
+-- function: Keep decoded chunks for a file only after it has been played repeatedly.
+function Player:_rememberPcmCache(path, attributes, chunks, sampleCount)
     local plays = (self.pcmPlayCounts[path] or 0) + 1
     self.pcmPlayCounts[path] = plays
 
@@ -106,8 +106,12 @@ function Player:_rememberPcmCache(path, attributes, samples)
         return
     end
 
-    local sampleCount = #samples
-    if sampleCount == 0 or sampleCount > self.pcmCacheMaxSamples then
+    if type(chunks) ~= "table"
+        or #chunks == 0
+        or sampleCount == nil
+        or sampleCount <= 0
+        or sampleCount > self.pcmCacheMaxSamples
+    then
         return
     end
 
@@ -120,7 +124,7 @@ function Player:_rememberPcmCache(path, attributes, samples)
 
     self.pcmCacheTick = self.pcmCacheTick + 1
     self.pcmCache[path] = {
-        samples = samples,
+        chunks = chunks,
         sampleCount = sampleCount,
         size = attributes.size,
         modification = attributes.modification,
@@ -196,13 +200,14 @@ function Player:_playAudioRun(items, onAudioStarted)
         return true
     end
 
+    -- function: Decode and play one DFPWM file, reusing cached PCM chunks for repeated assets.
     local function playFile(path)
         local attributes = self:_fileAttributes(path)
         local cacheable = attributes ~= nil
             and type(attributes.size) == "number"
             and self.pcmCacheMaxFileBytes > 0
+            and self.pcmCacheMaxSamples > 0
             and attributes.size <= self.pcmCacheMaxFileBytes
-            and attributes.size <= DFPWM_READ_SIZE
 
         local entry = self.pcmCache[path]
         if entry then
@@ -212,15 +217,26 @@ function Player:_playAudioRun(items, onAudioStarted)
             then
                 self.pcmCacheTick = self.pcmCacheTick + 1
                 entry.tick = self.pcmCacheTick
-                return submitDecoded(entry.samples)
+                for _, chunk in ipairs(entry.chunks) do
+                    if self.interruptRequested then
+                        return false, "interrupted"
+                    end
+                    local ok, reason = submitDecoded(chunk)
+                    if not ok then
+                        return false, reason
+                    end
+                end
+                return true
             end
 
             self:_dropPcmCacheEntry(path)
         end
 
         local decoder = dfpwm.make_decoder()
-        local cacheCandidate = nil
-        local chunkCount = 0
+        local willPromote = cacheable
+            and ((self.pcmPlayCounts[path] or 0) + 1) >= self.pcmCachePromoteAfterPlays
+        local cacheChunks = willPromote and {} or nil
+        local cacheSampleCount = 0
 
         for input in io.lines(path, DFPWM_READ_SIZE) do
             if self.interruptRequested then
@@ -234,16 +250,19 @@ function Player:_playAudioRun(items, onAudioStarted)
                     return false, reason
                 end
 
-                if cacheable and type(decoded) == "table" and #decoded > 0 then
-                    chunkCount = chunkCount + 1
-                    cacheCandidate = decoded
+                if cacheChunks and type(decoded) == "table" and #decoded > 0 then
+                    cacheSampleCount = cacheSampleCount + #decoded
+                    if cacheSampleCount <= self.pcmCacheMaxSamples then
+                        cacheChunks[#cacheChunks + 1] = decoded
+                    else
+                        cacheChunks = nil
+                    end
                 end
             end
         end
 
-        -- A cache entry always holds the single chunk produced by one read.
-        if cacheable and chunkCount == 1 then
-            self:_rememberPcmCache(path, attributes, cacheCandidate)
+        if cacheable then
+            self:_rememberPcmCache(path, attributes, cacheChunks, cacheSampleCount)
         end
 
         return true

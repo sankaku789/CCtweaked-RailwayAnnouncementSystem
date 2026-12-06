@@ -262,6 +262,9 @@ function PlaybackServer:cancel(sourceId, requestId, reason)
                 cancelledAt = now(),
                 reason = reason,
             })
+            if self.guidance then
+                self.guidance:notifyStateChanged()
+            end
             return true
         end
     end
@@ -531,25 +534,22 @@ end
 
 -- function: Run network intake, global queue processing, and the server guidance service.
 function PlaybackServer:run()
-    local guidanceTask = function()
-        if self.guidance then
-            self.guidance:run()
-        else
-            while true do
-                sleep(60)
-            end
-        end
-    end
-
-    parallel.waitForAll(
+    local tasks = {
         function()
             self:_monitorNetwork()
         end,
         function()
             self:_processQueue()
         end,
-        guidanceTask
-    )
+    }
+
+    if self.guidance then
+        tasks[#tasks + 1] = function()
+            self.guidance:run()
+        end
+    end
+
+    parallel.waitForAll(table.unpack(tasks))
 end
 
 return PlaybackServer
