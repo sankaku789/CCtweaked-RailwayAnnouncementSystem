@@ -223,9 +223,16 @@ local function copyTransferredData(input, output)
     end
 end
 
--- function: Copy one regular TAR entry into a temporary file and atomically replace the destination.
+-- function: Remove any existing destination file, then stream one regular TAR entry via a temporary file.
 local function writeEntryFile(input, target, size)
     ensureParent(target)
+
+    if fs.exists(target) then
+        if fs.isDir(target) then
+            error("Expected audio file but found directory: " .. target, 0)
+        end
+        fs.delete(target)
+    end
 
     local temporary = target .. ".import"
     if fs.exists(temporary) then
@@ -247,20 +254,35 @@ local function writeEntryFile(input, target, size)
         error(copyError, 0)
     end
 
+    fs.move(temporary, target)
+end
+
+-- function: Remove all existing files and subdirectories under the audio directory.
+local function clearAudioDirectory()
+    if not fs.exists(AUDIO_ROOT) then
+        return
+    end
+
+    if not fs.isDir(AUDIO_ROOT) then
+        fs.delete(AUDIO_ROOT)
+        return
+    end
+
+    for _, entry in ipairs(fs.list(AUDIO_ROOT)) do
+        fs.delete(fs.combine(AUDIO_ROOT, entry))
+    end
+end
+
+-- function: Remove any existing destination file, then stream a transferred file via a temporary file.
+local function writeTransferredFile(input, target)
+    ensureParent(target)
+
     if fs.exists(target) then
         if fs.isDir(target) then
-            fs.delete(temporary)
             error("Expected audio file but found directory: " .. target, 0)
         end
         fs.delete(target)
     end
-
-    fs.move(temporary, target)
-end
-
--- function: Copy one transferred file into a temporary file and atomically replace the destination.
-local function writeTransferredFile(input, target)
-    ensureParent(target)
 
     local temporary = target .. ".import"
     if fs.exists(temporary) then
@@ -282,20 +304,15 @@ local function writeTransferredFile(input, target)
         error(result, 0)
     end
 
-    if fs.exists(target) then
-        if fs.isDir(target) then
-            fs.delete(temporary)
-            error("Expected audio file but found directory: " .. target, 0)
-        end
-        fs.delete(target)
-    end
-
     fs.move(temporary, target)
     return result
 end
 
 -- function: Extract supported DFPWM files from a TAR stream into the local audio directory.
-local function extractTar(handle)
+local function extractTar(handle, clean)
+    if clean then
+        clearAudioDirectory()
+    end
     ensureDirectory(AUDIO_ROOT)
 
     local importedFiles = 0
@@ -399,11 +416,38 @@ local function waitForImportFile()
     end
 end
 
+-- function: Parse CLI flags for the audio importer.
+local function parseArgs(...)
+    local options = {
+        clean = false,
+    }
+
+    for _, arg in ipairs({ ... }) do
+        if arg == "--clean" then
+            options.clean = true
+        else
+            return nil, "Unknown option: " .. tostring(arg)
+        end
+    end
+
+    return options
+end
+
 -- function: Import one drag-and-dropped audio file into the local audio directory.
-local function main()
+local function main(...)
+    local options, parseError = parseArgs(...)
+    if not options then
+        printError(parseError)
+        print("Usage: import_audio [--clean]")
+        return
+    end
+
     print("Railway Announcement Audio Importer")
     print("TAR root must match the contents of /audio (approach/, class/, destination/, ...).")
     print("A single .dfpwm file is installed as /audio/melody/departure.dfpwm.")
+    if options.clean then
+        print("Clean mode: existing files in /audio will be removed before TAR import.")
+    end
 
     local file, kind = waitForImportFile()
 
@@ -423,7 +467,7 @@ local function main()
         return
     end
 
-    local ok, importedFiles, importedBytes, skippedEntries = pcall(extractTar, file)
+    local ok, importedFiles, importedBytes, skippedEntries = pcall(extractTar, file, options.clean)
     file.close()
 
     if not ok then
@@ -438,4 +482,4 @@ local function main()
     ))
 end
 
-main()
+main(...)
